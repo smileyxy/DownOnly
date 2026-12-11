@@ -27,6 +27,7 @@
 
         .toast-container { position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 9999; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
         .toast { padding: 10px 24px; border-radius: 12px; font-size: 13px; font-weight: 600; color: #fff; background: rgba(239,68,68,0.92); backdrop-filter: blur(8px); box-shadow: 0 4px 20px rgba(0,0,0,0.15); opacity: 0; transform: translateY(-12px); transition: all 0.3s ease; pointer-events: auto; }
+        .toast.toast-ok { background: rgba(16,185,129,0.92); }
         .toast.show { opacity: 1; transform: translateY(0); }
         input:disabled { opacity: 0.4; cursor: not-allowed; }
     </style>
@@ -149,9 +150,12 @@
         <div class="relative w-full max-w-md bg-white dark:bg-cardDark rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden transform transition-all scale-95 opacity-0 modal-content max-h-[80vh] flex flex-col">
             <div class="flex justify-between items-center p-6 border-b border-slate-100 dark:border-slate-800 sticky top-0 bg-white dark:bg-cardDark z-10">
                 <h3 class="font-bold text-lg">地址管理</h3>
-                <button onclick="toggleModal('urls-modal')" class="text-slate-400 hover:text-slate-600 dark:hover:text-white">
-                    <span class="icon-container" data-icon="close"></span>
-                </button>
+                <div class="flex items-center gap-2">
+                    <button onclick="restoreAllUrls()" class="px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-50 text-emerald-600 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-400 dark:hover:bg-emerald-500/25 transition-colors">一键恢复</button>
+                    <button onclick="toggleModal('urls-modal')" class="text-slate-400 hover:text-slate-600 dark:hover:text-white">
+                        <span class="icon-container" data-icon="close"></span>
+                    </button>
+                </div>
             </div>
             <div class="flex-1 overflow-y-auto p-4 space-y-1 no-scrollbar min-h-[180px]" id="urls-list">
                 <!-- URL rows rendered by JS -->
@@ -288,14 +292,15 @@
         let SVG_STOP = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M17 4h-10a3 3 0 0 0 -3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3 -3v-10a3 3 0 0 0 -3 -3z"/></svg>';
         const MONTH_NAMES = ['一月','二月','三月','四月','五月','六月','七月','八月','九月','十月','十一月','十二月'];
         const STATUS_MAP = {
-            running:         { text: '运行中',   txtCls: 'text-2xl font-bold text-emerald-500', dotCls: 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse mt-0.5', active: true },
-            sleeping:        { text: '休息中',   txtCls: 'text-2xl font-bold text-blue-400',    dotCls: 'w-2 h-2 rounded-full bg-blue-400 animate-pulse mt-0.5',    active: true },
-            quota_reached:   { text: '已达限额', txtCls: 'text-2xl font-bold text-amber-500',   dotCls: 'w-2 h-2 rounded-full bg-amber-500 mt-0.5',                 active: true },
-            out_of_schedule: { text: '未到时间', txtCls: 'text-2xl font-bold text-slate-400',   dotCls: 'w-2 h-2 rounded-full bg-slate-400 mt-0.5',                  active: true },
-            stopped:         { text: '已停用',   txtCls: 'text-2xl font-bold text-slate-400',   dotCls: 'w-2 h-2 rounded-full bg-slate-300 mt-0.5',                  active: false },
+            running:          { text: '运行中',   txtCls: 'text-2xl font-bold text-emerald-500', dotCls: 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse mt-0.5', active: true },
+            sleeping:         { text: '休息中',   txtCls: 'text-2xl font-bold text-blue-400',    dotCls: 'w-2 h-2 rounded-full bg-blue-400 animate-pulse mt-0.5',    active: true },
+            waiting_recovery: { text: '等待恢复', txtCls: 'text-2xl font-bold text-amber-500',   dotCls: 'w-2 h-2 rounded-full bg-amber-500 animate-pulse mt-0.5',   active: true },
+            quota_reached:    { text: '已达限额', txtCls: 'text-2xl font-bold text-amber-500',   dotCls: 'w-2 h-2 rounded-full bg-amber-500 mt-0.5',                 active: true },
+            out_of_schedule:  { text: '未到时间', txtCls: 'text-2xl font-bold text-slate-400',   dotCls: 'w-2 h-2 rounded-full bg-slate-400 mt-0.5',                  active: true },
+            stopped:          { text: '已停用',   txtCls: 'text-2xl font-bold text-slate-400',   dotCls: 'w-2 h-2 rounded-full bg-slate-300 mt-0.5',                  active: false },
         };
 
-        let liveChart, historyChart, currentMonth = new Date().getMonth() + 1, logRefreshTimer = null;
+        let liveChart, historyChart, currentMonth = new Date().getMonth() + 1, logRefreshTimer = null, urlRefreshTimer = null;
         let currentUrls = [], urlTestStatus = {};
 
         function formatTraffic(bytes) {
@@ -439,10 +444,10 @@
 
         // ── Toast 提示 ──
 
-        function showToast(msg) {
+        function showToast(msg, ok) {
             var c = document.getElementById('toast-container');
             var t = document.createElement('div');
-            t.className = 'toast'; t.textContent = msg;
+            t.className = 'toast' + (ok ? ' toast-ok' : ''); t.textContent = msg;
             c.appendChild(t);
             requestAnimationFrame(function() { t.classList.add('show'); });
             setTimeout(function() { t.classList.remove('show'); setTimeout(function() { t.remove(); }, 300); }, 3000);
@@ -608,12 +613,22 @@
                     }, 3000);
                 }
                 if (id === 'config-modal') loadConfig();
-                if (id === 'urls-modal') loadUrls();
+                if (id === 'urls-modal') {
+                    loadUrls();
+                    if (urlRefreshTimer) clearInterval(urlRefreshTimer);
+                    urlRefreshTimer = setInterval(function() {
+                        var box = document.getElementById('urls-list');
+                        var hasInput = box && box.querySelector('input');
+                        var isTesting = Object.keys(urlTestStatus).some(function(k) { return urlTestStatus[k] === 'testing'; });
+                        if (!_saveUrlsTimer && !hasInput && !isTesting) loadUrls(true);
+                    }, 5000);
+                }
                 modal.classList.remove('hidden');
                 setTimeout(() => { content.classList.remove('scale-95','opacity-0'); content.classList.add('scale-100','opacity-100'); }, 10);
             } else {
                 content.classList.remove('scale-100','opacity-100'); content.classList.add('scale-95','opacity-0');
                 if (id === 'log-modal' && logRefreshTimer) { clearInterval(logRefreshTimer); logRefreshTimer = null; }
+                if (id === 'urls-modal' && urlRefreshTimer) { clearInterval(urlRefreshTimer); urlRefreshTimer = null; }
                 setTimeout(() => modal.classList.add('hidden'), 200);
             }
         }
@@ -659,6 +674,58 @@
             unknown: { badge: 'bg-slate-100 text-slate-500 dark:bg-slate-700/50 dark:text-slate-400',  label: '未知' }
         };
 
+        function escapeHtml(str) {
+            return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        function formatCountdown(sec) {
+            sec = Math.max(0, Math.floor(sec));
+            if (sec < 60) return sec + '秒';
+            var m = Math.floor(sec / 60);
+            if (m < 60) return m + '分';
+            var h = Math.floor(m / 60);
+            var rm = m % 60;
+            return rm > 0 ? (h + '小时' + rm + '分') : (h + '小时');
+        }
+
+        function buildUrlSubtext(item, now) {
+            var status = item.status || 'unknown';
+            if (status === 'failed') {
+                if (item.permanent_fail) {
+                    return {
+                        cls: 'text-red-500 dark:text-red-400',
+                        text: '永久失败 · ' + (item.last_error || '非法/内网地址') + '（不自动重试）'
+                    };
+                }
+                var prefix = item.last_error ? (item.last_error + ' · ') : '';
+                if (item.next_retry_at && item.next_retry_at > now) {
+                    return {
+                        cls: 'text-red-500/80 dark:text-red-400/80',
+                        text: prefix + formatCountdown(item.next_retry_at - now) + '后自动探活'
+                    };
+                }
+                return {
+                    cls: 'text-red-500/80 dark:text-red-400/80',
+                    text: prefix + '即将自动探活'
+                };
+            }
+            if (status === 'normal' || status === 'unknown') {
+                if (item.fail_count > 0 && item.last_error) {
+                    return {
+                        cls: 'text-amber-600 dark:text-amber-400',
+                        text: '临时异常 ' + item.fail_count + '/3 · ' + item.last_error
+                    };
+                }
+                if (item.avoid_until && item.avoid_until > now) {
+                    return {
+                        cls: 'text-slate-400 dark:text-slate-500',
+                        text: '中断避让 · ' + formatCountdown(item.avoid_until - now) + '后优先恢复'
+                    };
+                }
+            }
+            return null;
+        }
+
         function renderUrlList() {
             var box = document.getElementById('urls-list');
             box.innerHTML = '';
@@ -666,6 +733,7 @@
                 box.innerHTML = '<div class="text-slate-300 dark:text-slate-600 text-center py-12 text-sm">暂无资源地址，点击下方“添加地址”</div>';
                 return;
             }
+            var now = Math.floor(Date.now() / 1000);
             currentUrls.forEach(function(item, i) {
                 var url = item.url;
                 var status = item.status || 'unknown';
@@ -673,13 +741,18 @@
                 var testing = urlTestStatus[url] === 'testing';
                 var badgeCls = testing ? 'bg-blue-100 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 animate-pulse' : meta.badge;
                 var badgeText = testing ? '测试中' : meta.label;
+                var sub = buildUrlSubtext(item, now);
+                var canRestore = status === 'slow' || status === 'failed' || item.fail_count > 0 || (item.avoid_until && item.avoid_until > now);
                 var row = document.createElement('div');
                 row.className = 'flex items-center gap-2 py-1.5 px-3 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors group';
                 row.dataset.idx = i;
                 row.innerHTML = '<span class="' + badgeCls + ' text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0">' + badgeText + '</span>'
-                    + '<span class="flex-1 text-sm font-mono truncate text-slate-600 dark:text-slate-300" title="' + url.replace(/"/g, '&quot;') + '">' + url.replace(/</g, '&lt;') + '</span>'
+                    + '<div class="flex-1 min-w-0">'
+                    + '<div class="text-sm font-mono truncate text-slate-600 dark:text-slate-300" title="' + escapeHtml(url) + '">' + escapeHtml(url) + '</div>'
+                    + (sub ? '<div class="text-[11px] truncate ' + sub.cls + '" title="' + escapeHtml(sub.text) + '">' + escapeHtml(sub.text) + '</div>' : '')
+                    + '</div>'
                     + '<span class="flex items-center shrink-0 gap-0.5">'
-                    + ((status === 'slow' || status === 'failed') ? '<button onclick="restoreUrl(' + i + ')" class="flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 transition-colors" title="恢复正常"><span class="icon-container" style="width:18px;height:18px" data-icon="play"></span></button>' : '')
+                    + (canRestore ? '<button onclick="restoreUrl(' + i + ')" class="flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 transition-colors" title="恢复正常"><span class="icon-container" style="width:18px;height:18px" data-icon="play"></span></button>' : '')
                     + '<button onclick="removeUrl(' + i + ')" class="flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors" title="删除"><span class="icon-container" style="width:18px;height:18px" data-icon="trash"></span></button>'
                     + '<button onclick="testUrl(' + i + ')" class="flex items-center justify-center w-6 h-6 rounded text-slate-300 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/10 transition-colors" title="测试"><span class="icon-container" style="width:18px;height:18px" data-icon="link"></span></button>'
                     + '</span>';
@@ -740,8 +813,26 @@
                 if (data.ok) {
                     item.status = 'normal';
                     item.attempts = 0;
+                    item.fail_count = 0;
+                    item.backoff_level = 0;
+                    item.fail_kind = '';
+                    item.last_error = '';
+                    item.next_retry_at = 0;
+                    item.avoid_until = 0;
+                    item.permanent_fail = false;
                     renderUrlList();
                 } else { showToast('恢复失败'); }
+            } catch(e) { showToast('网络错误'); }
+        }
+
+        async function restoreAllUrls() {
+            try {
+                var res = await fetch('/api/restore_all_urls', { method: 'POST' });
+                var data = await res.json();
+                if (data.ok) {
+                    await loadUrls();
+                    showToast(data.restored > 0 ? ('已恢复 ' + data.restored + ' 个地址') : '所有地址均已正常', true);
+                } else { showToast('一键恢复失败'); }
             } catch(e) { showToast('网络错误'); }
         }
 
@@ -760,6 +851,7 @@
                     // 不再静默吞错：保存被拒时提示原因，列表保留待重试
                     if (!data.ok) { showToast(data.error || '地址保存失败'); }
                 } catch(e) { showToast('网络错误，地址未保存'); }
+                finally { _saveUrlsTimer = null; }
             }, 300);
         }
 
@@ -776,11 +868,17 @@
                 clearTimeout(timer);
                 var data = await res.json();
                 urlTestStatus[url] = data.ok ? 'ok' : 'fail';
-                // 同步单项状态（与后端 applyTestResult 一致），不重置整个 currentUrls 以免覆盖未保存的本地修改
-                if (data.ok) {
-                    if (item.status === 'failed' || item.status === 'unknown') item.status = 'normal';
+                if (data.entry) {
+                    currentUrls[idx] = data.entry;
+                } else if (data.ok) {
+                    if (item.status === 'failed' || item.status === 'unknown') {
+                        item.status = 'normal';
+                        item.fail_count = 0; item.backoff_level = 0; item.fail_kind = '';
+                        item.last_error = ''; item.next_retry_at = 0; item.avoid_until = 0; item.permanent_fail = false;
+                    }
                 } else {
                     if (item.status === 'normal' || item.status === 'unknown') item.status = 'failed';
+                    if (data.error) item.last_error = data.error;
                 }
             } catch(e) {
                 urlTestStatus[url] = 'fail';
@@ -841,12 +939,12 @@
             input.click();
         }
 
-        async function loadUrls() {
+        async function loadUrls(keepTestStatus) {
             try {
                 var res = await fetch('/api/config'); if (!res.ok) return;
                 var c = await res.json();
                 currentUrls = (c.urls || []).slice();
-                urlTestStatus = {};
+                if (!keepTestStatus) urlTestStatus = {};
                 renderUrlList();
             } catch(e) {}
         }

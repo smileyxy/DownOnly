@@ -5,6 +5,12 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux-blue)](https://github.com/EchoPing07/DownOnly/releases)
 
+> **增强分支说明（`ghcr.io/smileyxy/downonly:latest`）**：
+> - **失败分级与误杀保护**：已传输 `>=1MB` 后的中途断流（`connection reset` / `unexpected EOF` / 读流超时）不再标红失败，改为保留健康态并短时避让切源；建连/5xx 等瞬时错误连续 3 次再标失败；429/403/404 立即进入分层退避冷却（含 `Retry-After` 支持与 ±20% 随机抖动）。
+> - **自动探活恢复与全源保活**：后台协程对冷却到期源及历史 `failed` 源错峰探活自愈；全部源不可用时进入 `waiting_recovery`（等待恢复）保活状态并按 `5m→10m→20m→30m` 退避探测，恢复任意一源即自动续跑，不再永久停服。
+> - **读流停滞看门狗**：解决连接黑洞静默断流导致 `resp.Body.Read` 永久卡死（Issue #14），45 秒无新数据自动中断并支持停止/切源秒级响应。
+> - **防风控与 UI 增强**：洗牌轮询避免连击同源/同域名、移除强制回源 `Cache-Control: no-cache` 并更新现代 UA、修复测速接口忽略 `Range` 时拉取全量文件问题、地址管理页展示失败原因与探活倒计时并支持「一键恢复」。
+
 ---
 
 ## 📖 项目背景
@@ -337,7 +343,8 @@ https://speed.cloudflare.com/__down?bytes=1000000000
 | GET | `/api/config` | 获取当前配置 |
 | POST | `/api/config` | 更新配置（JSON Body，URL 的 status/attempts 为服务端权威，前端传入将被忽略） |
 | GET | `/api/test_url?url=...` | 测试下载地址可达性，结果同步更新源状态 |
-| POST | `/api/restore_url?url=...` | 手动恢复指定源为正常（异常/失败 → 正常，计数清零） |
+| POST | `/api/restore_url?url=...` | 手动恢复指定源为正常（异常/失败 → 正常，计数与冷却清零） |
+| POST | `/api/restore_all_urls` | 一键恢复所有异常/失败/冷却中的源为正常 |
 
 ---
 

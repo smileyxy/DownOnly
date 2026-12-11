@@ -2,15 +2,18 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -869,4 +872,608 @@ func TestLogDownloadStartSuppress(t *testing.T) {
 		t.Errorf("聚合应在开始日志之前: %q", app.todayLogs[1].Msg)
 	}
 	app.closeLogFile()
+}
+
+// --- 高可用自愈、防风控与读停滞看门狗回归测试 ---
+
+func TestMidStreamDisconnectNotMarkedFailed(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	app := &App{
+		todayLogsDate: "2026-12-11",
+		config: Config{
+			URLs: []URLEntry{{
+				URL:          "https://cdn.example.com/big.iso",
+				Status:       statusNormal,
+				FailCount:    2,
+				BackoffLevel: 1,
+				FailKind:     failKindTransient,
+				LastError:    "old error",
+			}},
+		},
+	}
+	defer app.closeLogFile()
+
+	app.mu.Lock()
+	partial := app.recordDownloadFailure("https://cdn.example.com/big.iso", 2*1024*1024, errors.New("read: connection reset by peer"))
+	e := app.config.URLs[0]
+	app.mu.Unlock()
+
+	if !partial {
+		t.Fatalf("expected partialSuccess=true for mid-stream disconnect")
+	}
+	if e.Status != statusNormal {
+		t.Errorf("mid-stream disconnect should keep normal status, got %q", e.Status)
+	}
+	if e.FailCount != 0 || e.BackoffLevel != 0 || e.FailKind != "" || e.LastError != "" || e.NextRetryAt != 0 {
+		t.Errorf("expected failure counters cleared after >=1MB transfer, got %+v", e)
+	}
+	now := time.Now().Unix()
+	if e.AvoidUntil < now+14*60 || e.AvoidUntil > now+31*60 {
+		t.Errorf("expected AvoidUntil in 15~30m range, got delta=%ds", e.AvoidUntil-now)
+	}
+}
+
+func TestTransientFailureThresholdAndBackoff(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	app := &App{
+		todayLogsDate: "2026-12-11",
+		config: Config{
+			URLs: []URLEntry{{URL: "https://cdn.example.com/file.bin", Status: statusNormal}},
+		},
+	}
+	defer app.closeLogFile()
+
+	app.mu.Lock()
+	// 第 1、2 次 0 字节瞬时故障：不应标 failed
+	if p := app.recordDownloadFailure("https://cdn.example.com/file.bin", 0, &httpStatusError{StatusCode: 502}); p {
+		t.Fatal("0-byte 502 should not be partialSuccess")
+	}
+	if got := app.config.URLs[0].Status; got != statusNormal || app.config.URLs[0].FailCount != 1 {
+		t.Fatalf("after 1st transient failure: status=%q failCount=%d", got, app.config.URLs[0].FailCount)
+	}
+	app.recordDownloadFailure("https://cdn.example.com/file.bin", 128*1024, errReadStall)
+	if got := app.config.URLs[0].Status; got != statusNormal || app.config.URLs[0].FailCount != 2 {
+		t.Fatalf("after 2nd transient failure: status=%q failCount=%d", got, app.config.URLs[0].FailCount)
+	}
+	// 第 3 次达到阈值：标 failed 并进入 15m±20% 冷却
+	before := time.Now()
+	app.recordDownloadFailure("https://cdn.example.com/file.bin", 0, errors.New("dial tcp: connection refused"))
+	e := app.config.URLs[0]
+	app.mu.Unlock()
+
+	if e.Status != statusFailed || e.FailCount != 3 || e.BackoffLevel != 1 || e.FailKind != failKindTransient {
+		t.Fatalf("after 3rd transient failure unexpected entry: %+v", e)
+	}
+	if e.AvoidUntil != 0 {
+		t.Errorf("AvoidUntil should be cleared when marked failed, got %d", e.AvoidUntil)
+	}
+	minExpected := before.Add(12*time.Minute - 5*time.Second).Unix()
+	maxExpected := time.Now().Add(18*time.Minute + 5*time.Second).Unix()
+	if e.NextRetryAt < minExpected || e.NextRetryAt > maxExpected {
+		t.Errorf("NextRetryAt %d out of 15m±20%% window [%d, %d]", e.NextRetryAt, minExpected, maxExpected)
+	}
+}
+
+func TestRiskControlStatusCodesBackoff(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	app := &App{
+		todayLogsDate: "2026-12-11",
+		config: Config{
+			URLs: []URLEntry{
+				{URL: "https://cdn.example.com/429", Status: statusNormal},
+				{URL: "https://cdn.example.com/429ra", Status: statusNormal},
+				{URL: "https://cdn.example.com/403", Status: statusNormal},
+				{URL: "https://cdn.example.com/404", Status: statusNormal},
+				{URL: "http://127.0.0.1/local", Status: statusUnknown},
+			},
+		},
+	}
+	defer app.closeLogFile()
+
+	if d := parseRetryAfter("3600"); d != time.Hour {
+		t.Errorf("parseRetryAfter(3600) = %v, want 1h", d)
+	}
+	futureDate := time.Now().Add(2 * time.Hour).UTC().Format(http.TimeFormat)
+	if d := parseRetryAfter(futureDate); d < 119*time.Minute || d > 121*time.Minute {
+		t.Errorf("parseRetryAfter(http-date) = %v, want ~2h", d)
+	}
+
+	now := time.Now()
+	app.mu.Lock()
+	app.recordDownloadFailure("https://cdn.example.com/429", 0, &httpStatusError{StatusCode: 429})
+	app.recordDownloadFailure("https://cdn.example.com/429ra", 0, &httpStatusError{StatusCode: 429, RetryAfter: 2 * time.Hour})
+	app.recordDownloadFailure("https://cdn.example.com/403", 0, &httpStatusError{StatusCode: 403})
+	app.recordDownloadFailure("https://cdn.example.com/404", 0, &httpStatusError{StatusCode: 404})
+	e429 := app.config.URLs[0]
+	e429ra := app.config.URLs[1]
+	e403 := app.config.URLs[2]
+	e404 := app.config.URLs[3]
+	app.mu.Unlock()
+
+	if e429.Status != statusFailed || e429.FailKind != failKindRateLimit {
+		t.Errorf("429 entry wrong: %+v", e429)
+	}
+	if e429.NextRetryAt < now.Add(24*time.Minute-2*time.Second).Unix() || e429.NextRetryAt > now.Add(36*time.Minute+5*time.Second).Unix() {
+		t.Errorf("429 NextRetryAt out of 30m±20%%: %+v", e429)
+	}
+	if e429ra.NextRetryAt < now.Add(2*time.Hour-2*time.Second).Unix() {
+		t.Errorf("429 with Retry-After=2h should not retry before 2h: %+v", e429ra)
+	}
+	if e403.Status != statusFailed || e403.FailKind != failKindForbidden || e403.NextRetryAt < now.Add(96*time.Minute-2*time.Second).Unix() {
+		t.Errorf("403 entry wrong: %+v", e403)
+	}
+	if e404.Status != statusFailed || e404.FailKind != failKindNotFound || e404.NextRetryAt < now.Add(288*time.Minute-2*time.Second).Unix() {
+		t.Errorf("404 entry wrong: %+v", e404)
+	}
+
+	outcome := probeURL(context.Background(), "http://127.0.0.1/local")
+	if outcome.OK || !outcome.Permanent {
+		t.Fatalf("local URL probe should be permanent failure, got %+v", outcome)
+	}
+	app.applyTestResultDetail("http://127.0.0.1/local", outcome)
+	if !app.config.URLs[4].PermanentFail || app.config.URLs[4].NextRetryAt != 0 || app.config.URLs[4].Status != statusFailed {
+		t.Errorf("local URL should be PermanentFail with NextRetryAt=0, got %+v", app.config.URLs[4])
+	}
+}
+
+func TestPickNextURLShuffleAndAntiConsecutive(t *testing.T) {
+	app := &App{
+		config: Config{
+			URLs: []URLEntry{
+				{URL: "https://a.example.com/1", Status: statusNormal},
+				{URL: "https://b.example.com/2", Status: statusNormal},
+				{URL: "https://c.example.com/3", Status: statusNormal},
+			},
+		},
+	}
+
+	var prevURL, prevHost string
+	for round := 0; round < 5; round++ {
+		seen := make(map[string]bool)
+		for i := 0; i < 3; i++ {
+			e := app.pickNextURL(false)
+			if e == nil {
+				t.Fatal("expected non-nil URL")
+			}
+			if e.URL == prevURL || urlHost(e.URL) == prevHost {
+				t.Fatalf("consecutive hit detected: prev=%s cur=%s", prevURL, e.URL)
+			}
+			seen[e.URL] = true
+			prevURL = e.URL
+			prevHost = urlHost(e.URL)
+		}
+		if len(seen) != 3 {
+			t.Fatalf("shuffle bag round %d missed URLs, seen=%v", round, seen)
+		}
+	}
+
+	now := time.Now().Unix()
+	app2 := &App{
+		config: Config{
+			URLs: []URLEntry{
+				{URL: "https://a.example.com/1", Status: statusNormal, AvoidUntil: now + 300},
+				{URL: "https://b.example.com/2", Status: statusNormal, AvoidUntil: now + 600},
+				{URL: "https://c.example.com/3", Status: statusNormal, AvoidUntil: 0},
+			},
+		},
+	}
+	if e := app2.pickNextURL(false); e == nil || e.URL != "https://c.example.com/3" {
+		t.Errorf("should pick ready URL c first, got %+v", e)
+	}
+	if e := app2.pickNextURLExcluding(false, map[string]bool{"https://c.example.com/3": true}); e == nil || e.URL != "https://a.example.com/1" {
+		t.Errorf("when only avoided remain, should pick earliest AvoidUntil (a), got %+v", e)
+	}
+}
+
+func TestDoDownloadReadStallWatchdog(t *testing.T) {
+	origStall := readStallTimeout
+	t.Cleanup(func() { readStallTimeout = origStall })
+
+	t.Run("stalled stream", func(t *testing.T) {
+		readStallTimeout = 200 * time.Millisecond
+		blockCh := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("partial-data"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-blockCh:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(blockCh)
+			srv.Close()
+		}()
+
+		app := &App{}
+		app.isRunning.Store(true)
+		app.currentSpeedLimit.Store(50)
+
+		start := time.Now()
+		n, err := app.doDownload(srv.URL)
+		elapsed := time.Since(start)
+		if !errors.Is(err, errReadStall) {
+			t.Fatalf("expected errReadStall, got %v (bytes=%d)", err, n)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("stall watchdog took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("shouldStop unblocks Read", func(t *testing.T) {
+		readStallTimeout = 10 * time.Second
+		blockCh := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-blockCh:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(blockCh)
+			srv.Close()
+		}()
+
+		app := &App{}
+		app.isRunning.Store(true)
+		app.currentSpeedLimit.Store(50)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			app.shouldStop.Store(true)
+		}()
+
+		start := time.Now()
+		_, err := app.doDownload(srv.URL)
+		if err != nil {
+			t.Fatalf("expected nil err on shouldStop, got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("shouldStop took too long to unblock Read: %v", time.Since(start))
+		}
+	})
+
+	t.Run("shouldSwitch unblocks Read", func(t *testing.T) {
+		readStallTimeout = 10 * time.Second
+		blockCh := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-blockCh:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(blockCh)
+			srv.Close()
+		}()
+
+		app := &App{}
+		app.isRunning.Store(true)
+		app.currentSpeedLimit.Store(50)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			app.shouldSwitch.Store(true)
+		}()
+
+		start := time.Now()
+		_, err := app.doDownload(srv.URL)
+		if !errors.Is(err, errSlowSwitch) {
+			t.Fatalf("expected errSlowSwitch, got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Errorf("shouldSwitch took too long to unblock Read: %v", time.Since(start))
+		}
+	})
+}
+
+func TestProbeURLIgnoresRangeNoFullDrain(t *testing.T) {
+	origAllowed := urlAllowedFunc
+	urlAllowedFunc = func(string) (bool, bool) { return true, false }
+	t.Cleanup(func() { urlAllowedFunc = origAllowed })
+
+	var sentBytes atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 故意忽略 Range，返回 200 并试图流式发送 50MB
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 32*1024)
+		for i := 0; i < 1600; i++ {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			n, err := w.Write(chunk)
+			sentBytes.Add(int64(n))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	outcome := probeURL(ctx, srv.URL)
+	if !outcome.OK {
+		t.Fatalf("expected probe OK, got %+v", outcome)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("probe took too long: %v", time.Since(start))
+	}
+	if sent := sentBytes.Load(); sent > 2*1024*1024 {
+		t.Errorf("probe should not drain full body, server sent %d bytes", sent)
+	}
+}
+
+func TestRecoveryProberAutoHealsExpiredAndLegacyFailed(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	origAllowed := urlAllowedFunc
+	urlAllowedFunc = func(string) (bool, bool) { return true, false }
+	t.Cleanup(func() { urlAllowedFunc = origAllowed })
+
+	var okHits, failHits, futureHits atomic.Int32
+	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		okHits.Add(1)
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer srvOK.Close()
+
+	srvFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failHits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srvFail.Close()
+
+	srvFuture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		futureHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvFuture.Close()
+
+	now := time.Now().Unix()
+	app := &App{
+		todayLogsDate:  "2026-12-11",
+		status:         "running",
+		recoveryWakeCh: make(chan struct{}, 1),
+		config: Config{
+			ScheduleStart: "00:00",
+			ScheduleEnd:   "23:59",
+			URLs: []URLEntry{
+				{URL: srvOK.URL, Status: statusFailed, NextRetryAt: 0}, // 旧版无 NextRetryAt 失败源
+				{URL: srvFail.URL, Status: statusFailed, NextRetryAt: now - 5, BackoffLevel: 1},
+				{URL: srvFuture.URL, Status: statusFailed, NextRetryAt: now + 3600},
+				{URL: "http://127.0.0.1/perm", Status: statusFailed, PermanentFail: true, NextRetryAt: 0},
+			},
+		},
+	}
+	defer app.closeLogFile()
+
+	// 停止状态下不应探活
+	app.runRecoveryProbeOnce()
+	if okHits.Load() != 0 || failHits.Load() != 0 {
+		t.Fatalf("stopped app should not probe")
+	}
+
+	app.isRunning.Store(true)
+	// waiting_recovery 由主等待循环自己控制，recoveryProber 跳过
+	app.status = "waiting_recovery"
+	app.runRecoveryProbeOnce()
+	if okHits.Load() != 0 {
+		t.Fatalf("waiting_recovery should skip background prober")
+	}
+
+	app.status = "running"
+	// 第 1 轮：srvOK (NextRetryAt=0 最早) 应被探活并恢复
+	app.runRecoveryProbeOnce()
+	if app.config.URLs[0].Status != statusNormal || app.config.URLs[0].BackoffLevel != 0 {
+		t.Errorf("legacy failed URL should auto-heal to normal, got %+v", app.config.URLs[0])
+	}
+
+	// 第 2 轮：srvFail (NextRetryAt=now-5) 探测失败应递增 BackoffLevel 并延后 NextRetryAt
+	app.runRecoveryProbeOnce()
+	if app.config.URLs[1].Status != statusFailed || app.config.URLs[1].BackoffLevel != 2 || app.config.URLs[1].NextRetryAt <= time.Now().Unix() {
+		t.Errorf("still-failing URL should bump backoff, got %+v", app.config.URLs[1])
+	}
+
+	// 第 3 轮：只剩未到期 srvFuture 和 PermanentFail，不应再发请求
+	app.runRecoveryProbeOnce()
+	if futureHits.Load() != 0 {
+		t.Errorf("future URL should not be probed before NextRetryAt, hits=%d", futureHits.Load())
+	}
+}
+
+func TestWaitingRecoveryDoesNotDisableService(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	origAllowed := urlAllowedFunc
+	origAllDown := allDownBackoffs
+	origMinWait := minRecoveryWait
+	urlAllowedFunc = func(string) (bool, bool) { return true, false }
+	allDownBackoffs = []time.Duration{50 * time.Millisecond}
+	minRecoveryWait = 50 * time.Millisecond
+	t.Cleanup(func() {
+		urlAllowedFunc = origAllowed
+		allDownBackoffs = origAllDown
+		minRecoveryWait = origMinWait
+	})
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) >= 2 {
+			w.WriteHeader(http.StatusPartialContent)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	app := &App{
+		todayLogsDate:  "2026-12-11",
+		status:         "running",
+		recoveryWakeCh: make(chan struct{}, 1),
+		stats:          Stats{Daily: map[string]uint64{}, TodayDate: "2026-12-11", Enabled: true},
+		config: Config{
+			ScheduleStart: "00:00",
+			ScheduleEnd:   "23:59",
+			URLs: []URLEntry{{
+				URL:         srv.URL,
+				Status:      statusFailed,
+				NextRetryAt: time.Now().Add(time.Hour).Unix(),
+			}},
+		},
+	}
+	app.isRunning.Store(true)
+	defer app.closeLogFile()
+
+	done := make(chan struct{})
+	go func() {
+		app.runWaitingRecovery()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		app.isRunning.Store(false)
+		app.signalRecoveryWake()
+		<-done
+		t.Fatal("runWaitingRecovery timed out")
+	}
+
+	if !app.isRunning.Load() || !app.stats.Enabled {
+		t.Errorf("service must stay enabled during/after waiting_recovery: isRunning=%v enabled=%v",
+			app.isRunning.Load(), app.stats.Enabled)
+	}
+	if app.config.URLs[0].Status != statusNormal || app.status != "running" {
+		t.Errorf("expected recovered normal/running, got urlStatus=%q appStatus=%q",
+			app.config.URLs[0].Status, app.status)
+	}
+}
+
+func TestMidnightResetsSlowNotPermanentFailed(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	app := &App{
+		todayLogsDate: yesterday,
+		stats:         Stats{Daily: map[string]uint64{}, TodayDate: yesterday},
+		config: Config{
+			SpeedLimitMbps: 10, SlowSwitchThreshold: 60, SlowSwitchMaxAttempts: 3,
+			DailyQuotaMinGB: 100, DailyQuotaMaxGB: 200,
+			ScheduleStart: "00:00", ScheduleEnd: "23:59",
+			URLs: []URLEntry{
+				{URL: "http://slow.example.com", Status: statusSlow, Attempts: 3},
+				{URL: "http://perm.example.com", Status: statusFailed, PermanentFail: true, Attempts: 1},
+				{URL: "http://tempfail.example.com", Status: statusFailed, FailKind: failKindTransient, NextRetryAt: 9999999999},
+			},
+		},
+	}
+	defer app.closeLogFile()
+
+	app.checkDateChange()
+
+	if app.config.URLs[0].Status != statusUnknown || app.config.URLs[0].Attempts != 0 {
+		t.Errorf("slow URL should reset to unknown at midnight, got %+v", app.config.URLs[0])
+	}
+	if app.config.URLs[1].Status != statusFailed || !app.config.URLs[1].PermanentFail || app.config.URLs[1].Attempts != 0 {
+		t.Errorf("permanent failed URL should remain failed, got %+v", app.config.URLs[1])
+	}
+	if app.config.URLs[2].Status != statusFailed || app.config.URLs[2].NextRetryAt != 9999999999 {
+		t.Errorf("transient failed URL backoff should remain managed by prober, got %+v", app.config.URLs[2])
+	}
+}
+
+func TestRestoreAllAndConfigMergePreservesMetadata(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	app := &App{
+		todayLogsDate:  "2026-12-11",
+		recoveryWakeCh: make(chan struct{}, 1),
+		config: Config{
+			SpeedLimitMbps: 50, SlowSwitchThreshold: 60, SlowSwitchMaxAttempts: 3,
+			DailyQuotaMinGB: 100, DailyQuotaMaxGB: 200,
+			ScheduleStart: "00:00", ScheduleEnd: "23:59",
+			SleepMinMinutes: 5, SleepMaxMinutes: 15,
+			URLs: []URLEntry{{
+				URL:          "https://cdn.example.com/a",
+				Status:       statusFailed,
+				Attempts:     1,
+				FailCount:    3,
+				BackoffLevel: 2,
+				FailKind:     failKindForbidden,
+				LastError:    "HTTP 403 拒绝访问",
+				NextRetryAt:  1234567890,
+				AvoidUntil:   1234567000,
+			}},
+		},
+	}
+	defer app.closeLogFile()
+
+	body := `{"speed_limit_mbps":50,"min_speed_mbps":0,"slow_switch_threshold":60,"slow_switch_max_attempts":3,"daily_quota_min_gb":100,"daily_quota_max_gb":200,"schedule_start":"00:00","schedule_end":"23:59","sleep_min_minutes":5,"sleep_max_minutes":15,"urls":[{"url":"https://cdn.example.com/a","status":"normal","attempts":0},{"url":"https://cdn.example.com/b","status":"normal","attempts":0}]}`
+	w := httptest.NewRecorder()
+	app.handleConfig(w, httptest.NewRequest("POST", "/api/config", strings.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleConfig failed: %d %s", w.Code, w.Body.String())
+	}
+
+	gotA := app.config.URLs[0]
+	if gotA.Status != statusFailed || gotA.FailCount != 3 || gotA.BackoffLevel != 2 ||
+		gotA.FailKind != failKindForbidden || gotA.LastError != "HTTP 403 拒绝访问" ||
+		gotA.NextRetryAt != 1234567890 || gotA.AvoidUntil != 1234567000 {
+		t.Errorf("handleConfig POST should preserve server failure metadata, got %+v", gotA)
+	}
+	gotB := app.config.URLs[1]
+	if gotB.Status != statusUnknown || gotB.FailCount != 0 {
+		t.Errorf("new URL should be unknown with clean metadata, got %+v", gotB)
+	}
+
+	w2 := httptest.NewRecorder()
+	app.handleRestoreAllURLs(w2, httptest.NewRequest("POST", "/api/restore_all_urls", nil))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("handleRestoreAllURLs failed: %d", w2.Code)
+	}
+	var resp struct {
+		OK       bool `json:"ok"`
+		Restored int  `json:"restored"`
+	}
+	if err := json.Unmarshal(w2.Body.Bytes(), &resp); err != nil || !resp.OK || resp.Restored != 2 {
+		t.Fatalf("unexpected restore_all response: %s (%v)", w2.Body.String(), err)
+	}
+	for _, u := range app.config.URLs {
+		if u.Status != statusNormal || u.FailCount != 0 || u.BackoffLevel != 0 || u.NextRetryAt != 0 || u.LastError != "" {
+			t.Errorf("URL not cleanly restored: %+v", u)
+		}
+	}
 }
