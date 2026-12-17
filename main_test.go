@@ -1738,15 +1738,16 @@ func TestMidStreamDisconnectNoDuplicateCompleteLog(t *testing.T) {
 func TestDoDownloadDynamicSpeedDropNoLongSleep(t *testing.T) {
 	app := &App{}
 	app.isRunning.Store(true)
-	app.currentSpeedLimit.Store(100) // 12.5 MB/s -> chunkTarget = 3.125 MB
+	app.currentSpeedLimit.Store(200) // 25 MB/s -> chunkTarget = 6.25 MB
 
+	const totalChunks = 24 // 24 * 256KB = 6,291,456 B ≈ 6.29 MB
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		chunk := make([]byte, 256*1024)
-		for i := 0; i < 14; i++ { // 3.5 MB
+		for i := 0; i < totalChunks; i++ {
 			if i == 4 {
-				// 写满 1MB 后把限速骤降到 1 Mbps，验证当前块仍按 100 Mbps 节流而非睡 25s
-				app.currentSpeedLimit.Store(1)
+				// 写满 1MB 后把限速骤降到 5 Mbps (625 KB/s)，验证当前块仍按 200 Mbps 节流而非睡 ~10s
+				app.currentSpeedLimit.Store(5)
 			}
 			if _, err := w.Write(chunk); err != nil {
 				return
@@ -1761,8 +1762,8 @@ func TestDoDownloadDynamicSpeedDropNoLongSleep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("doDownload err = %v", err)
 	}
-	if n != 14*256*1024 {
-		t.Errorf("downloaded = %d, want %d", n, 14*256*1024)
+	if n != totalChunks*256*1024 {
+		t.Errorf("downloaded = %d, want %d", n, totalChunks*256*1024)
 	}
 	if elapsed > 2*time.Second {
 		t.Errorf("dynamic speed drop caused overly long sleep: %v", elapsed)
