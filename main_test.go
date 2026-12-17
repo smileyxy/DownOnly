@@ -1113,12 +1113,14 @@ func TestDoDownloadReadStallWatchdog(t *testing.T) {
 
 	t.Run("shouldStop unblocks Read", func(t *testing.T) {
 		readStallTimeout = 10 * time.Second
+		entered := make(chan struct{})
 		blockCh := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			if fl, ok := w.(http.Flusher); ok {
 				fl.Flush()
 			}
+			close(entered)
 			select {
 			case <-blockCh:
 			case <-r.Context().Done():
@@ -1133,14 +1135,18 @@ func TestDoDownloadReadStallWatchdog(t *testing.T) {
 		app.isRunning.Store(true)
 		app.currentSpeedLimit.Store(50)
 		go func() {
-			time.Sleep(100 * time.Millisecond)
+			<-entered
+			time.Sleep(50 * time.Millisecond)
+			app.mu.Lock()
 			app.shouldStop.Store(true)
+			app.cancelDownloadLocked(errUserStop)
+			app.mu.Unlock()
 		}()
 
 		start := time.Now()
 		_, err := app.doDownload(srv.URL)
-		if err != nil {
-			t.Fatalf("expected nil err on shouldStop, got %v", err)
+		if !errors.Is(err, errUserStop) {
+			t.Fatalf("expected errUserStop on shouldStop, got %v", err)
 		}
 		if time.Since(start) > 2*time.Second {
 			t.Errorf("shouldStop took too long to unblock Read: %v", time.Since(start))
@@ -1149,12 +1155,14 @@ func TestDoDownloadReadStallWatchdog(t *testing.T) {
 
 	t.Run("shouldSwitch unblocks Read", func(t *testing.T) {
 		readStallTimeout = 10 * time.Second
+		entered := make(chan struct{})
 		blockCh := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			if fl, ok := w.(http.Flusher); ok {
 				fl.Flush()
 			}
+			close(entered)
 			select {
 			case <-blockCh:
 			case <-r.Context().Done():
@@ -1169,8 +1177,12 @@ func TestDoDownloadReadStallWatchdog(t *testing.T) {
 		app.isRunning.Store(true)
 		app.currentSpeedLimit.Store(50)
 		go func() {
-			time.Sleep(100 * time.Millisecond)
+			<-entered
+			time.Sleep(50 * time.Millisecond)
+			app.mu.Lock()
 			app.shouldSwitch.Store(true)
+			app.cancelDownloadLocked(errSlowSwitch)
+			app.mu.Unlock()
 		}()
 
 		start := time.Now()
@@ -1474,5 +1486,285 @@ func TestRestoreAllAndConfigMergePreservesMetadata(t *testing.T) {
 		if u.Status != statusNormal || u.FailCount != 0 || u.BackoffLevel != 0 || u.NextRetryAt != 0 || u.LastError != "" {
 			t.Errorf("URL not cleanly restored: %+v", u)
 		}
+	}
+}
+
+func TestDoDownloadCancelOnToggleStop(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	app := &App{
+		todayLogsDate:    "2026-12-17",
+		readStallTimeout: 10 * time.Second,
+		stats:            Stats{Daily: map[string]uint64{}, TodayDate: "2026-12-17"},
+	}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+	defer app.closeLogFile()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.doDownload(srv.URL)
+		done <- err
+	}()
+
+	<-entered
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	w := httptest.NewRecorder()
+	app.handleToggle(w, httptest.NewRequest("POST", "/api/toggle", nil))
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errUserStop) {
+			t.Fatalf("err = %v, want errUserStop", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("stop cancel took too long: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("doDownload did not unblock after handleToggle stop")
+	}
+}
+
+func TestDoDownloadStopThenRestartKeepsCause(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	app := &App{
+		todayLogsDate:    "2026-12-17",
+		readStallTimeout: 10 * time.Second,
+		stats:            Stats{Daily: map[string]uint64{}, TodayDate: "2026-12-17"},
+	}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+	defer app.closeLogFile()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.doDownload(srv.URL)
+		done <- err
+	}()
+
+	<-entered
+	time.Sleep(50 * time.Millisecond)
+
+	// 停止后极短时间内立即再次启动：context.WithCancelCause 应锁存 errUserStop
+	app.handleToggle(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/toggle", nil))
+	app.handleToggle(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/toggle", nil))
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errUserStop) {
+			t.Fatalf("expected latched errUserStop after stop-then-restart, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("doDownload did not return after stop-then-restart")
+	}
+}
+
+func TestHandleStatusStalledIndicator(t *testing.T) {
+	zeros := make([]float64, stallUIThreshold)
+
+	app := &App{
+		status:       "running",
+		currentURL:   "http://a.example.com",
+		speedHistory: append([]float64(nil), zeros...),
+	}
+	app.isRunning.Store(true)
+
+	checkStalled := func(want bool, desc string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		app.handleStatus(w, httptest.NewRequest("GET", "/api/status", nil))
+		var resp struct {
+			Status  string `json:"status"`
+			Stalled bool   `json:"stalled"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Stalled != want {
+			t.Errorf("%s: stalled = %v, want %v (status=%q)", desc, resp.Stalled, want, resp.Status)
+		}
+	}
+
+	checkStalled(true, "running 连续 15s 为 0")
+
+	app.speedHistory[0] = -1
+	checkStalled(false, "含空闲哨兵 -1")
+
+	app.speedHistory[0] = 0
+	app.speedHistory[len(app.speedHistory)-1] = 12.5
+	checkStalled(false, "存在非零流量")
+
+	app.speedHistory = append([]float64(nil), zeros...)
+	app.status = "sleeping"
+	checkStalled(false, "sleeping 态")
+}
+
+func TestRedirectSSRFBlocked(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	srvSecret := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("secret-internal-data"))
+	}))
+	defer srvSecret.Close()
+
+	srvRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvSecret.URL+"/secret", http.StatusFound)
+	}))
+	defer srvRedirect.Close()
+
+	origAllowed := urlAllowedFunc
+	urlAllowedFunc = func(raw string) (bool, bool) {
+		if strings.HasPrefix(raw, srvRedirect.URL) {
+			return true, false
+		}
+		return isAllowedURL(raw)
+	}
+	t.Cleanup(func() { urlAllowedFunc = origAllowed })
+
+	outcome := probeURL(context.Background(), srvRedirect.URL)
+	if outcome.OK || !outcome.Permanent {
+		t.Fatalf("probeURL should reject redirect to 127.0.0.1 as permanent, got %+v", outcome)
+	}
+
+	app := &App{
+		todayLogsDate: "2026-12-17",
+		config: Config{
+			URLs: []URLEntry{{URL: srvRedirect.URL, Status: statusNormal}},
+		},
+	}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(50)
+	defer app.closeLogFile()
+
+	_, err := app.doDownload(srvRedirect.URL)
+	if !errors.Is(err, errRedirectUnsafe) {
+		t.Fatalf("doDownload expected errRedirectUnsafe, got %v", err)
+	}
+
+	app.mu.Lock()
+	partial := app.recordDownloadFailure(srvRedirect.URL, 0, err)
+	e := app.config.URLs[0]
+	app.mu.Unlock()
+	if partial || !e.PermanentFail || e.Status != statusFailed || e.NextRetryAt != 0 {
+		t.Fatalf("redirect SSRF should mark PermanentFail without auto-retry, got partial=%v entry=%+v", partial, e)
+	}
+}
+
+func TestMidStreamDisconnectNoDuplicateCompleteLog(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	app := &App{
+		todayLogsDate: "2026-12-17",
+		config: Config{
+			URLs: []URLEntry{{URL: "https://cdn.example.com/big.iso", Status: statusNormal}},
+		},
+	}
+	defer app.closeLogFile()
+
+	app.mu.Lock()
+	partial := app.recordDownloadFailure("https://cdn.example.com/big.iso", 2*1024*1024, errors.New("unexpected EOF"))
+	app.flushProgress()
+	logs := append([]LogEntry(nil), app.todayLogs...)
+	app.mu.Unlock()
+
+	if !partial {
+		t.Fatal("expected partialSuccess=true")
+	}
+	var sawDisconnect, sawComplete bool
+	for _, entry := range logs {
+		if strings.Contains(entry.Msg, "下载中途断开") {
+			sawDisconnect = true
+		}
+		if strings.Contains(entry.Msg, "下载完成:") {
+			sawComplete = true
+		}
+	}
+	if !sawDisconnect {
+		t.Errorf("expected disconnect log, got %+v", logs)
+	}
+	if sawComplete {
+		t.Errorf("mid-stream disconnect must not emit duplicate '下载完成' log, got %+v", logs)
+	}
+}
+
+func TestDoDownloadDynamicSpeedDropNoLongSleep(t *testing.T) {
+	app := &App{}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100) // 12.5 MB/s -> chunkTarget = 3.125 MB
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 256*1024)
+		for i := 0; i < 14; i++ { // 3.5 MB
+			if i == 4 {
+				// 写满 1MB 后把限速骤降到 1 Mbps，验证当前块仍按 100 Mbps 节流而非睡 25s
+				app.currentSpeedLimit.Store(1)
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	n, err := app.doDownload(srv.URL)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("doDownload err = %v", err)
+	}
+	if n != 14*256*1024 {
+		t.Errorf("downloaded = %d, want %d", n, 14*256*1024)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("dynamic speed drop caused overly long sleep: %v", elapsed)
 	}
 }

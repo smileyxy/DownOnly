@@ -5,10 +5,10 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux-blue)](https://github.com/EchoPing07/DownOnly/releases)
 
-> **说明**：本仓库为基于原项目 [EchoPing07/DownOnly](https://github.com/EchoPing07/DownOnly) 的个人自用 Fork（镜像：`ghcr.io/smileyxy/downonly:latest`），主要针对长期无人值守运行做了以下稳定性增强：
+> **说明**：本仓库为基于原项目 [EchoPing07/DownOnly](https://github.com/EchoPing07/DownOnly) 的个人自用 Fork（已同步上游 `v1.3.2`，镜像：`ghcr.io/smileyxy/downonly:latest`），主要针对长期无人值守运行做了以下稳定性增强：
 > - **失败分级与误杀保护**：已传输 `>=1MB` 后的中途断流（`connection reset` / `unexpected EOF` / 读流超时）不再标红失败，改为保留健康态并短时避让切源；建连/5xx 等瞬时错误连续 3 次再标失败；429/403/404 立即进入分层退避冷却（含 `Retry-After` 支持与 ±20% 随机抖动）。
 > - **自动探活恢复与全源保活**：后台协程对冷却到期源及历史 `failed` 源错峰探活自愈；全部源不可用时进入 `waiting_recovery`（等待恢复）保活状态并按 `5m→10m→20m→30m` 退避探测，恢复任意一源即自动续跑，不再永久停服。
-> - **读流停滞看门狗**：解决连接黑洞静默断流导致 `resp.Body.Read` 永久卡死（Issue #14），45 秒无新数据自动中断并支持停止/切源秒级响应。
+> - **零延迟中断与读流停滞看门狗（同步上游 v1.3.2）**：采用 `context.WithCancelCause` + `time.AfterFunc` 实现停止/切源/调度外/限额 **0ms 即时打断**与 30 秒无数据自动断流（解决 Issue #14）；补齐 DNS 10 秒超时、动态降速节流修复、302 重定向 SSRF 复检与 WebUI 连续 15 秒零速「等待数据」停滞提示。
 > - **防风控与 UI 增强**：洗牌轮询避免连击同源/同域名、移除强制回源 `Cache-Control: no-cache` 并更新现代 UA、修复测速接口忽略 `Range` 时拉取全量文件问题、地址管理页展示失败原因与探活倒计时并支持「一键恢复」。
 
 ---
